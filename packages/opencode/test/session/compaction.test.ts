@@ -52,6 +52,10 @@ const usage = (input: ConstructorParameters<typeof Usage>[0]) => new Usage(input
 
 const basicUsage = () => usage({ inputTokens: 1, outputTokens: 1, totalTokens: 2 })
 
+const isSummaryMessage = (
+  m: SessionV1.WithParts,
+): m is SessionV1.WithParts & { info: SessionV1.Assistant } => m.info.role === "assistant" && m.info.summary === true
+
 afterEach(() => {
   mock.restore()
 })
@@ -193,26 +197,33 @@ function createCompactionMarker(sessionID: SessionID) {
   )
 }
 
-function fake(
-  input: Parameters<SessionProcessorModule.SessionProcessor.Interface["create"]>[0],
-  result: "continue" | "compact",
-) {
-  const msg = input.assistantMessage
-  return {
-    get message() {
-      return msg
-    },
-    updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
-    completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
-    process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
-  } satisfies SessionProcessorModule.SessionProcessor.Handle
+function processorLayer(result: "continue" | "compact") {
+  return processorSequenceLayer([result])
 }
 
-function processorLayer(result: "continue" | "compact") {
+function processorSequenceLayer(results: Array<"continue" | "compact" | "stop" | "error">) {
+  let index = 0
   return Layer.succeed(
     SessionProcessorModule.SessionProcessor.Service,
     SessionProcessorModule.SessionProcessor.Service.of({
-      create: Effect.fn("TestSessionProcessor.create")((input) => Effect.succeed(fake(input, result))),
+      create: Effect.fn("TestSessionProcessor.create")((input) => {
+        const msg = input.assistantMessage
+        return Effect.succeed({
+          get message() {
+            return msg
+          },
+          updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
+          completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
+          process: Effect.fn("TestSessionProcessor.process")(() => {
+            const result = results[Math.min(index++, results.length - 1)]
+            if (result === "error") {
+              msg.error = new SessionV1.APIError({ message: "boom", isRetryable: false }).toObject()
+              return Effect.succeed("stop")
+            }
+            return Effect.succeed(result)
+          }),
+        } satisfies SessionProcessorModule.SessionProcessor.Handle)
+      }),
     }),
   )
 }
@@ -250,6 +261,7 @@ type CompactionProcessOptions = {
   plugin?: Layer.Layer<Plugin.Service>
   provider?: ReturnType<typeof wide>
   config?: Layer.Layer<Config.Service>
+  processor?: Layer.Layer<SessionProcessorModule.SessionProcessor.Service>
 }
 
 function withCompaction(options?: CompactionProcessOptions) {
@@ -262,17 +274,11 @@ function compactionProcessLayer(options?: CompactionProcessOptions) {
     [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
     [SessionSummary.node, summary],
   ]
-  if (!options?.llm) {
-    return AppNodeBuilder.build(compactionTestNode, [
-      ...replacements,
-      [SessionProcessorModule.SessionProcessor.node, processorLayer(options?.result ?? "continue")],
-      ...(options?.plugin ? ([[Plugin.node, options.plugin]] as const) : []),
-      ...(options?.config ? ([[Config.node, options.config]] as const) : []),
-    ])
-  }
+  const processor = options?.processor ?? (!options?.llm ? processorLayer(options?.result ?? "continue") : undefined)
   return AppNodeBuilder.build(compactionTestNode, [
     ...replacements,
-    [LLM.node, options.llm],
+    ...(processor ? ([[SessionProcessorModule.SessionProcessor.node, processor]] as const) : []),
+    ...(options?.llm ? ([[LLM.node, options.llm]] as const) : []),
     ...(options?.plugin ? ([[Plugin.node, options.plugin]] as const) : []),
     ...(options?.config ? ([[Config.node, options.config]] as const) : []),
   ])
@@ -290,6 +296,35 @@ function readCompactionPart(sessionID: SessionID) {
         messages.at(-2)?.parts.find((item): item is SessionV1.CompactionPart => item.type === "compaction"),
       ),
     )
+}
+
+// Session whose last turn is too big to keep whole: a large assistant message
+// followed by a small one, so compaction splits the turn at `keep`.
+function createSplitTurnSession(root: string) {
+  return Effect.gen(function* () {
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    yield* createUserMessage(session.id, "older")
+    const recent = yield* createUserMessage(session.id, "recent turn")
+    const large = yield* createAssistantMessage(session.id, recent.id, root)
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: large.id,
+      sessionID: session.id,
+      type: "text",
+      text: "z".repeat(2_000),
+    })
+    const keep = yield* createAssistantMessage(session.id, recent.id, root)
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: keep.id,
+      sessionID: session.id,
+      type: "text",
+      text: "keep tail",
+    })
+    yield* createSummaryCompaction(session.id)
+    return { sessionID: session.id, keep, large }
+  })
 }
 
 function llm() {
@@ -452,82 +487,40 @@ describe("session.compaction.isOverflow", () => {
     ),
   )
 
-  // ─── Bug reproduction tests ───────────────────────────────────────────
-  // These tests demonstrate that when limit.input is set, isOverflow()
-  // does not subtract any headroom for the next model response. This means
-  // compaction only triggers AFTER we've already consumed the full input
-  // budget, leaving zero room for the next API call's output tokens.
-  //
-  // Compare: without limit.input, usable = context - output (reserves space).
-  // With limit.input, usable = limit.input (reserves nothing).
-  //
+  // With limit.input set, isOverflow() subtracts the output buffer from the
+  // input limit (see overflow.ts usable()) so the next response keeps
+  // headroom. Both configurations below must trigger for the same 198K count.
   // Related issues: #10634, #8089, #11086, #12621
-  // Open PRs: #6875, #12924
 
   it.live(
-    "BUG: no headroom when limit.input is set — compaction should trigger near boundary but does not",
+    "triggers compaction near the boundary when limit.input is set",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const compact = yield* SessionCompaction.Service
         // Simulate Claude with prompt caching: input limit = 200K, output limit = 32K
         const model = createModel({ context: 200_000, input: 200_000, output: 32_000 })
 
-        // We've used 198K tokens total. Only 2K under the input limit.
-        // On the next turn, the full conversation (198K) becomes input,
-        // plus the model needs room to generate output — this WILL overflow.
         const tokens = { input: 180_000, output: 15_000, reasoning: 0, cache: { read: 3_000, write: 0 } }
         // count = 180K + 3K + 15K = 198K
-        // usable = limit.input = 200K (no output subtracted!)
-        // 198K > 200K = false → no compaction triggered
-
-        // WITHOUT limit.input: usable = 200K - 32K = 168K, and 198K > 168K = true ✓
-        // WITH limit.input: usable = 200K, and 198K > 200K = false ✗
-
-        // With 198K used and only 2K headroom, the next turn will overflow.
-        // Compaction MUST trigger here.
+        // usable = limit.input - output buffer = 200K - 20K = 180K
+        // 198K >= 180K → compaction triggers before the next turn would overflow.
         expect(yield* compact.isOverflow({ tokens, model })).toBe(true)
       }),
     ),
   )
 
   it.live(
-    "BUG: without limit.input, same token count correctly triggers compaction",
+    "same token count triggers compaction without limit.input",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const compact = yield* SessionCompaction.Service
         // Same model but without limit.input — uses context - output instead
         const model = createModel({ context: 200_000, output: 32_000 })
 
-        // Same token usage as above
         const tokens = { input: 180_000, output: 15_000, reasoning: 0, cache: { read: 3_000, write: 0 } }
         // count = 198K
         // usable = context - output = 200K - 32K = 168K
-        // 198K > 168K = true → compaction correctly triggered
-
-        const result = yield* compact.isOverflow({ tokens, model })
-        expect(result).toBe(true) // ← Correct: headroom is reserved
-      }),
-    ),
-  )
-
-  it.live(
-    "BUG: asymmetry — limit.input model allows 30K more usage before compaction than equivalent model without it",
-    provideTmpdirInstance(() =>
-      Effect.gen(function* () {
-        const compact = yield* SessionCompaction.Service
-        // Two models with identical context/output limits, differing only in limit.input
-        const withInputLimit = createModel({ context: 200_000, input: 200_000, output: 32_000 })
-        const withoutInputLimit = createModel({ context: 200_000, output: 32_000 })
-
-        // 170K total tokens — well above context-output (168K) but below input limit (200K)
-        const tokens = { input: 166_000, output: 10_000, reasoning: 0, cache: { read: 5_000, write: 0 } }
-
-        const withLimit = yield* compact.isOverflow({ tokens, model: withInputLimit })
-        const withoutLimit = yield* compact.isOverflow({ tokens, model: withoutInputLimit })
-
-        // Both models have identical real capacity — they should agree:
-        expect(withLimit).toBe(true) // should compact (170K leaves no room for 32K output)
-        expect(withoutLimit).toBe(true) // correctly compacts (170K > 168K)
+        expect(yield* compact.isOverflow({ tokens, model })).toBe(true)
       }),
     ),
   )
@@ -1060,25 +1053,89 @@ describe("session.compaction.process", () => {
       return Effect.gen(function* () {
         const test = yield* TestInstance
         const ssn = yield* SessionNs.Service
+        const { sessionID, keep, large } = yield* createSplitTurnSession(test.directory)
+        const msgs = yield* ssn.messages({ sessionID })
+        const parent = msgs.at(-1)?.info.id
+        expect(parent).toBeTruthy()
+        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID, auto: false })
+
+        const part = yield* readCompactionPart(sessionID)
+        expect(part?.type).toBe("compaction")
+        expect(part?.tail_start_id).toBe(keep.id)
+        expect(captured).toContain("zzzz")
+        expect(captured).not.toContain("keep tail")
+
+        const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(sessionID))
+        expect(filtered.map((msg) => msg.info.id).slice(0, 3)).toEqual([parent!, expect.any(String), keep.id])
+        expect(filtered[1]?.info.role).toBe("assistant")
+        expect(filtered[1]?.info.role === "assistant" ? filtered[1].info.summary : false).toBe(true)
+        expect(filtered.map((msg) => msg.info.id)).not.toContain(large.id)
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "generates a turn context summary for a split turn so the retained tail keeps request context",
+    () => {
+      const stub = llm()
+      let main = ""
+      let prefix = ""
+      stub.push(reply("summary", (input) => (main = JSON.stringify(input.messages))))
+      stub.push(
+        reply(
+          "**Compacted Turn Context:**\n\n## Original Request\n- fix the flaky test",
+          (input) => (prefix = JSON.stringify(input.messages)),
+        ),
+      )
+      return Effect.gen(function* () {
+        const test = yield* TestInstance
+        const ssn = yield* SessionNs.Service
+        const { sessionID, keep } = yield* createSplitTurnSession(test.directory)
+        const msgs = yield* ssn.messages({ sessionID })
+        const parent = msgs.at(-1)?.info.id
+        expect(parent).toBeTruthy()
+        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID, auto: false })
+
+        const part = yield* readCompactionPart(sessionID)
+        expect(part?.tail_start_id).toBe(keep.id)
+
+        // The main summary still covers the whole head, including the split-turn prefix.
+        expect(main).toContain("[User]: recent turn")
+        expect(main).toContain("zzzz")
+        expect(main).not.toContain("keep tail")
+
+        // The turn context call summarizes only the split-turn prefix, never the retained tail.
+        expect(prefix).toContain("## Original Request")
+        expect(prefix).toContain("[User]: recent turn")
+        expect(prefix).toContain("zzzz")
+        expect(prefix).not.toContain("keep tail")
+        expect(prefix).not.toContain("older")
+
+        // The summary message carries both the main summary and the turn context section.
+        const summaryMsg = (yield* ssn.messages({ sessionID })).find(isSummaryMessage)
+        const texts = summaryMsg?.parts.filter((p): p is SessionV1.TextPart => p.type === "text").map((p) => p.text) ?? []
+        expect(texts).toHaveLength(2)
+        expect(texts[0]).toBe("summary")
+        expect(texts[1]).toContain("**Compacted Turn Context:**")
+        expect(texts[1]).toContain("## Original Request")
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "does not generate a turn context summary when the retained tail starts at a turn boundary",
+    () => {
+      const stub = llm()
+      let secondCall = false
+      stub.push(reply("summary"))
+      stub.push(reply("unused", () => (secondCall = true)))
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
         const session = yield* ssn.create({})
         yield* createUserMessage(session.id, "older")
-        const recent = yield* createUserMessage(session.id, "recent turn")
-        const large = yield* createAssistantMessage(session.id, recent.id, test.directory)
-        yield* ssn.updatePart({
-          id: PartID.ascending(),
-          messageID: large.id,
-          sessionID: session.id,
-          type: "text",
-          text: "z".repeat(2_000),
-        })
-        const keep = yield* createAssistantMessage(session.id, recent.id, test.directory)
-        yield* ssn.updatePart({
-          id: PartID.ascending(),
-          messageID: keep.id,
-          sessionID: session.id,
-          type: "text",
-          text: "keep tail",
-        })
+        const last = yield* createUserMessage(session.id, "last turn")
         yield* createSummaryCompaction(session.id)
 
         const msgs = yield* ssn.messages({ sessionID: session.id })
@@ -1087,18 +1144,49 @@ describe("session.compaction.process", () => {
         yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
 
         const part = yield* readCompactionPart(session.id)
-        expect(part?.type).toBe("compaction")
-        expect(part?.tail_start_id).toBe(keep.id)
-        expect(captured).toContain("zzzz")
-        expect(captured).not.toContain("keep tail")
+        expect(part?.tail_start_id).toBe(last.id)
+        expect(secondCall).toBe(false)
 
-        const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
-        expect(filtered.map((msg) => msg.info.id).slice(0, 3)).toEqual([parent!, expect.any(String), keep.id])
-        expect(filtered[1]?.info.role).toBe("assistant")
-        expect(filtered[1]?.info.role === "assistant" ? filtered[1].info.summary : false).toBe(true)
-        expect(filtered.map((msg) => msg.info.id)).not.toContain(large.id)
-      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
+        const summaryMsg = (yield* ssn.messages({ sessionID: session.id })).find(
+          isSummaryMessage,
+        )
+        const texts = summaryMsg?.parts.filter((p): p is SessionV1.TextPart => p.type === "text").map((p) => p.text) ?? []
+        expect(texts).toHaveLength(1)
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 10_000 }) }))
     },
+    { git: true },
+  )
+
+  const turnContextFailure = (sequence: Array<"continue" | "compact" | "stop" | "error">) =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const { sessionID } = yield* createSplitTurnSession(test.directory)
+      const msgs = yield* ssn.messages({ sessionID })
+      const parent = msgs.at(-1)?.info.id
+      expect(parent).toBeTruthy()
+      const result = yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID, auto: false })
+
+      expect(result).toBe("continue")
+      const summaryMsg = (yield* ssn.messages({ sessionID })).find(isSummaryMessage)
+      expect(summaryMsg?.info.finish).not.toBe("error")
+      expect(summaryMsg?.info.error).toBeUndefined()
+    }).pipe(
+      withCompaction({
+        processor: processorSequenceLayer(sequence),
+        config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }),
+      }),
+    )
+
+  itCompaction.instance(
+    "continues with the main summary when the turn context summary overflows",
+    () => turnContextFailure(["continue", "compact"]),
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "keeps the main summary when the turn context summary errors",
+    () => turnContextFailure(["continue", "error"]),
     { git: true },
   )
 
