@@ -6,6 +6,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
 import { Token } from "@/util/token"
+import { errorMessage } from "@/util/error"
 import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
@@ -31,6 +32,21 @@ const TOOL_OUTPUT_MAX_CHARS = 2_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
 const MAX_PRESERVE_RECENT_TOKENS = 15_000
+
+const TURN_PREFIX_SUMMARIZATION_PROMPT = `The messages below are the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained verbatim in context after this summary.
+
+Start your response with the heading **Compacted Turn Context:** and then summarize the prefix so the retained suffix keeps its request context:
+
+## Original Request
+[What did the user ask for in this turn?]
+
+## Early Progress
+- [Key decisions and work done in the prefix]
+
+## Context for Suffix
+- [Information needed to understand the retained recent work]
+
+Be concise. Focus on what is needed to understand the kept suffix.`
 type Turn = {
   start: number
   end: number
@@ -40,6 +56,9 @@ type Turn = {
 type Tail = {
   start: number
   id: MessageID
+  // Set when the cut lands mid-turn; the turn prefix is summarized separately
+  // so the retained suffix keeps its request context.
+  prefixStart?: number
 }
 
 type CompletedCompaction = {
@@ -156,6 +175,7 @@ function splitTurn(input: {
       return {
         start,
         id: input.messages[start]!.info.id,
+        prefixStart: input.turn.start,
       } satisfies Tail
     }
     return undefined
@@ -264,6 +284,8 @@ const layer = Layer.effect(
       if (!keep || keep.start === 0) return { head: input.messages, tail_start_id: undefined }
       return {
         head: input.messages.slice(0, keep.start),
+        turnPrefix:
+          keep.prefixStart !== undefined ? input.messages.slice(keep.prefixStart, keep.start) : undefined,
         tail_start_id: keep.id,
       }
     })
@@ -456,6 +478,50 @@ const layer = Layer.effect(
         processor.message.finish = "error"
         yield* session.updateMessage(processor.message)
         return "stop"
+      }
+
+      // A mid-turn cut leaves the retained suffix without its request context.
+      // Summarize the split-turn prefix separately so the suffix stays framed.
+      if (result === "continue" && !compacting.prompt && selected.turnPrefix?.length) {
+        const prefixConversation = selected.turnPrefix.map(serialize).filter(Boolean).join("\n\n")
+        // The turn context is an enhancement: the main summary already covers the
+        // split-turn prefix, so failures degrade gracefully instead of failing the
+        // recovery path.
+        if (prefixConversation) {
+          const finish = processor.message.finish
+          const prefixResult = yield* processor.process({
+            user: userMessage,
+            agent,
+            sessionID: input.sessionID,
+            tools: {},
+            system: [],
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: `<conversation>\n${prefixConversation}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`,
+                  },
+                ],
+              },
+            ],
+            model,
+          })
+          if (prefixResult === "compact") {
+            yield* Effect.logWarning("turn context summary skipped: context overflow")
+          }
+          if (processor.message.error) {
+            const error = processor.message.error
+            processor.message.error = undefined
+            processor.message.finish = finish
+            yield* session.updateMessage(processor.message)
+            yield* Effect.logWarning("turn context summary failed; keeping main summary", {
+              "session.id": input.sessionID,
+              error: errorMessage(error),
+            })
+          }
+        }
       }
 
       if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
